@@ -19,6 +19,9 @@ class QRScanner {
 
   async start() {
     if (this.isScanning) return;
+    if (!this.detector) {
+      throw new Error('QR scanning is not supported in this browser. Use your camera app instead.');
+    }
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         video: {

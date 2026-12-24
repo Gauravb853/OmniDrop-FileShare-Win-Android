@@ -15,7 +15,7 @@
     if ('serviceWorker' in navigator) {
       caches.keys().then(keys => {
         keys.forEach(k => {
-          if (k !== 'omnidrop-v3') caches.delete(k);
+          if (k !== 'omnidrop-v3.9') caches.delete(k);
         });
       });
     }
@@ -31,7 +31,6 @@
       <div class="brand">
         <div class="logo-pulse">
           <svg class="brand-icon" viewBox="0 0 512 512" width="34" height="34">
-            <use href="/icons/icon-512.svg#grad"></use>
             <circle cx="256" cy="256" r="140" fill="#3b82f6" opacity="0.85" />
             <path d="M220 280 L220 200 L190 230 L170 210 L220 160 L270 210 L250 230 L220 200 Z" fill="#ffffff" />
             <path d="M292 232 L292 312 L322 282 L342 302 L292 352 L242 302 L262 282 L292 312 Z" fill="#ffffff" />
@@ -39,15 +38,11 @@
         </div>
         <div class="brand-text">
           <h1>OmniDrop</h1>
-          <span class="brand-sub">Android &bull; Windows High-Speed Transfer</span>
+          <span class="brand-sub">Cross-Platform High-Speed File Transfer</span>
         </div>
       </div>
 
       <div class="header-actions">
-        <div class="device-pill">
-          <span class="device-icon">💻</span>
-          <input type="text" id="deviceNameInput" class="device-input" title="Click to rename this device" value="Device">
-        </div>
         <span id="connectionPill" class="badge badge-success">Online</span>
         <button id="btnInstallPwa" class="btn btn-sm btn-accent" style="display: none;">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
@@ -149,7 +144,7 @@
           <div id="noPeersPrompt" class="no-peers-box">
             <div class="no-peers-icon">📡</div>
             <h4>Waiting for Peer to Connect...</h4>
-            <p>Open <strong><span id="primaryIpBadge">...</span>:5050</strong> on your other device or scan the QR code to pair instantly.</p>
+            <p>Open <strong><span id="primaryIpBadge">...</span>:<span id="primaryPortBadge">5050</span></strong> on your other device or scan the QR code to pair instantly.</p>
           </div>
         </div>
       </section>
@@ -207,18 +202,25 @@
 
     <!-- TAB 4: Bluetooth & Hotspot -->
     <section class="tab-content" id="tab-bluetooth">
+      <div id="alreadyConnectedNotice" style="display: none; padding: 12px 16px; border: 1px solid rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.1); border-radius: var(--radius-sm); color: var(--color-success); font-size: 0.9rem;">
+        ✅ Already connected to a peer device. Other connection methods are disabled while connected.
+      </div>
+
       <div class="card">
         <div class="card-header">
           <div class="card-title">📶 Direct Wi-Fi Mobile Hotspot (Ultra-Fast 100+ MB/s)</div>
         </div>
         <p class="text-muted">
-          No Wi-Fi router around? Turn on Mobile Hotspot on your Windows PC or Android phone. Devices connect directly with full Wi-Fi speeds anywhere.
+          No Wi-Fi router around? Turn on Mobile Hotspot on your Windows PC or phone. Devices connect directly with full Wi-Fi speeds anywhere.
         </p>
         <div class="button-row">
           <button id="btnOpenHotspot" class="btn btn-outline">
             Open Windows Hotspot Settings
           </button>
         </div>
+        <p id="mobileHotspotHint" class="text-muted" style="display: none; margin-top: 10px; font-size: 0.85rem;">
+          Open Hotspot settings on your device to turn on Mobile Hotspot.
+        </p>
       </div>
 
       <div class="card">
@@ -239,6 +241,9 @@
             Scan Nearby Web Bluetooth Devices
           </button>
         </div>
+        <p id="mobileBluetoothHint" class="text-muted" style="display: none; margin-top: 10px; font-size: 0.85rem;">
+          Open Bluetooth settings on your device to pair or send small files.
+        </p>
         <div id="bluetoothStatus" class="bluetooth-status-box"></div>
       </div>
 
@@ -287,6 +292,15 @@
       <div class="card">
         <div class="card-header">
           <div class="card-title">⚙️ Application Settings</div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="deviceNameInput">This Device Name:</label>
+          <div class="device-pill" style="width: 100%; border-radius: var(--radius-sm); padding: 8px 12px;">
+            <span id="deviceIcon" class="device-icon">💻</span>
+            <input type="text" id="deviceNameInput" class="device-input" style="width: 100%;" title="Click to rename this device" value="Device">
+          </div>
+          <small class="text-muted">Shown to other connected devices on your network.</small>
         </div>
 
         <!-- PC Received Files Destination (Only shown on Desktop PC) -->
@@ -393,6 +407,28 @@
         <p id="cancelledMessage">The file transfer was cancelled by the peer device.</p>
         <div class="modal-actions" style="margin-top: 20px;">
           <button id="btnCloseCancelledModal" class="btn btn-primary">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hotspot QR Auto-Prompt Modal (Host PC) -->
+    <div class="modal-overlay" id="hotspotQrModal">
+      <div class="modal-card">
+        <div class="modal-icon">📶</div>
+        <h3 id="hotspotQrTitle">Hotspot Connected</h3>
+        <p id="hotspotQrMessage" class="text-muted">Scan this QR code on your phone to open OmniDrop and start sharing.</p>
+
+        <div class="qr-display-box" style="margin: 16px auto;">
+          <img id="hotspotQrImg" alt="Hotspot QR Code" class="qr-image">
+        </div>
+
+        <div class="qr-url-pill" style="justify-content: center; margin-bottom: 16px;">
+          <span class="url-label">Open:</span>
+          <span id="hotspotQrUrl" class="url-value">http://...</span>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btnCloseHotspotQr" class="btn btn-primary">Done / Close</button>
         </div>
       </div>
     </div>

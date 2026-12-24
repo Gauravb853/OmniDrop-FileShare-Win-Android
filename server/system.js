@@ -5,18 +5,29 @@ const path = require('node:path');
 const config = require('./config.js');
 
 function openDownloadsFolder(targetPath = null) {
-  const pathToOpen = targetPath || config.downloadsDir;
-  if (!fs.existsSync(pathToOpen)) {
+  let pathToOpen = config.downloadsDir;
+  if (typeof targetPath === 'string' && targetPath.trim()) {
+    const resolved = path.resolve(targetPath);
+    if (fs.existsSync(resolved)) {
+      pathToOpen = resolved;
+    }
+  }
+
+  if (pathToOpen === config.downloadsDir && !fs.existsSync(pathToOpen)) {
     fs.mkdirSync(pathToOpen, { recursive: true });
   }
 
   if (process.platform === 'win32') {
-    // If it's a file, select it in Explorer; if it's a folder, open it
-    if (fs.existsSync(pathToOpen) && fs.statSync(pathToOpen).isFile()) {
-      exec(`explorer.exe /select,"${pathToOpen}"`);
-    } else {
-      exec(`explorer.exe "${pathToOpen}"`);
-    }
+    // Use spawn with argument array (no shell) to prevent command injection
+    const args = fs.existsSync(pathToOpen) && fs.statSync(pathToOpen).isFile()
+      ? ['/select,', pathToOpen]
+      : [pathToOpen];
+    const proc = spawn('explorer.exe', args, {
+      detached: true,
+      stdio: 'ignore',
+    });
+    proc.on('error', () => {});
+    proc.unref();
     return true;
   }
   return false;
@@ -55,12 +66,18 @@ function openBluetoothSettings() {
 }
 
 function setDownloadsDirectory(newPath) {
-  if (!newPath || typeof newPath !== 'string') return false;
+  if (!newPath || typeof newPath !== 'string' || !newPath.trim()) return false;
   try {
-    if (!fs.existsSync(newPath)) {
-      fs.mkdirSync(newPath, { recursive: true });
+    const resolved = path.resolve(newPath.trim());
+    if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {
+      return false;
     }
-    config.downloadsDir = newPath;
+    if (!fs.existsSync(resolved)) {
+      fs.mkdirSync(resolved, { recursive: true });
+    }
+    // Verify directory is writable
+    fs.accessSync(resolved, fs.constants.W_OK);
+    config.downloadsDir = resolved;
     return true;
   } catch (err) {
     console.error('Failed to change downloads dir:', err);

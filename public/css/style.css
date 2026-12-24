@@ -494,9 +494,24 @@ body {
 
 .network-selector-row {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 0.88rem;
+  width: 100%;
+  max-width: 420px;
+}
+
+.network-selector-row label {
+  text-align: center;
+  font-weight: 500;
+}
+
+.network-selector-row .form-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 
 .form-select, .form-input, .form-textarea {
@@ -519,7 +534,10 @@ body {
 .qr-url-pill {
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
   background: rgba(15, 23, 42, 0.8);
   border: 1px solid var(--border-color);
   padding: 8px 16px;
@@ -535,6 +553,7 @@ body {
 .url-value {
   color: var(--color-accent);
   font-weight: 600;
+  word-break: break-all;
 }
 
 .qr-tips {
@@ -713,6 +732,12 @@ body {
 
 .btn-icon:hover {
   color: var(--text-primary);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .button-row {

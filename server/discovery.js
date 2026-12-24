@@ -57,6 +57,7 @@ class DiscoveryService {
           this.announceSelf();
           this.cleanupStaleDevices();
         }, 3000);
+        if (this.broadcastTimer.unref) this.broadcastTimer.unref();
 
         this.announceSelf();
       });
@@ -100,11 +101,15 @@ class DiscoveryService {
   }
 
   stop() {
-    if (this.broadcastTimer) clearInterval(this.broadcastTimer);
+    if (this.broadcastTimer) {
+      clearInterval(this.broadcastTimer);
+      this.broadcastTimer = null;
+    }
     if (this.socket) {
       try {
         this.socket.close();
       } catch (e) {}
+      this.socket = null;
     }
   }
 }

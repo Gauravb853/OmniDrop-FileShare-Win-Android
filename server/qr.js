@@ -49,16 +49,16 @@ const QRCode = (function () {
     return result;
   }
 
-  // Version specs: [version, totalCodewords, ecCodewords, charCountBits]
-  // Mode: Byte (8-bit), Error Correction Level M
+  // Version specs: [version, totalCodewords, ecCodewords, charCountBits, blocks]
+  // Mode: Byte (8-bit), Error Correction Level M (ISO/IEC 18004 Table 9)
   const SPECS = [
     null,
-    { ver: 1, size: 21, totalCW: 26, ecCW: 10, dataCW: 16, ccBits: 8 },
-    { ver: 2, size: 25, totalCW: 44, ecCW: 16, dataCW: 28, ccBits: 8 },
-    { ver: 3, size: 29, totalCW: 70, ecCW: 26, dataCW: 44, ccBits: 8 },
-    { ver: 4, size: 33, totalCW: 100, ecCW: 36, dataCW: 64, ccBits: 8 },
-    { ver: 5, size: 37, totalCW: 134, ecCW: 48, dataCW: 86, ccBits: 8 },
-    { ver: 6, size: 41, totalCW: 172, ecCW: 64, dataCW: 108, ccBits: 8 },
+    { ver: 1, size: 21, totalCW: 26, ecCW: 10, dataCW: 16, ccBits: 8, blocks: 1, blockDataCW: 16, blockEcCW: 10 },
+    { ver: 2, size: 25, totalCW: 44, ecCW: 16, dataCW: 28, ccBits: 8, blocks: 1, blockDataCW: 28, blockEcCW: 16 },
+    { ver: 3, size: 29, totalCW: 70, ecCW: 26, dataCW: 44, ccBits: 8, blocks: 1, blockDataCW: 44, blockEcCW: 26 },
+    { ver: 4, size: 33, totalCW: 100, ecCW: 36, dataCW: 64, ccBits: 8, blocks: 2, blockDataCW: 32, blockEcCW: 18 },
+    { ver: 5, size: 37, totalCW: 134, ecCW: 48, dataCW: 86, ccBits: 8, blocks: 2, blockDataCW: 43, blockEcCW: 24 },
+    { ver: 6, size: 41, totalCW: 172, ecCW: 64, dataCW: 108, ccBits: 8, blocks: 4, blockDataCW: 27, blockEcCW: 16 },
   ];
 
   const ALIGNMENT_PATTERNS = {
@@ -75,7 +75,7 @@ const QRCode = (function () {
       const maxDataBytes = spec.dataCW - 2; // 4 bit mode + 8 bit length
       if (byteLength <= maxDataBytes) return spec;
     }
-    return SPECS[6];
+    throw new RangeError(`QR payload too long (${byteLength} bytes; maximum supported is 106 bytes)`);
   }
 
   function encodeData(str, spec) {
@@ -124,13 +124,28 @@ const QRCode = (function () {
       dataCW[i] = b;
     }
 
-    // Calculate Error Correction codewords
-    const ecCW = calcEC(dataCW, spec.ecCW);
+    // Split into RS blocks, compute EC per block, and interleave per ISO/IEC 18004
+    const dataBlocks = [];
+    const ecBlocks = [];
+    for (let b = 0; b < spec.blocks; b++) {
+      const start = b * spec.blockDataCW;
+      const block = dataCW.subarray(start, start + spec.blockDataCW);
+      dataBlocks.push(block);
+      ecBlocks.push(calcEC(block, spec.blockEcCW));
+    }
 
-    // Combine Data + EC
     const full = new Uint8Array(spec.totalCW);
-    full.set(dataCW, 0);
-    full.set(ecCW, dataCW.length);
+    let idx = 0;
+    for (let i = 0; i < spec.blockDataCW; i++) {
+      for (let b = 0; b < spec.blocks; b++) {
+        full[idx++] = dataBlocks[b][i];
+      }
+    }
+    for (let i = 0; i < spec.blockEcCW; i++) {
+      for (let b = 0; b < spec.blocks; b++) {
+        full[idx++] = ecBlocks[b][i];
+      }
+    }
     return full;
   }
 
@@ -196,11 +211,18 @@ const QRCode = (function () {
     setModule(4 * spec.ver + 9, 8, 1);
 
     // Format information area (reserve)
+    // Top-left: row 8 cols 0..8, col 8 rows 0..8
     for (let i = 0; i <= 8; i++) {
-      if (!isReserved[8][i]) isReserved[8][i] = true;
-      if (!isReserved[i][8]) isReserved[i][8] = true;
-      if (!isReserved[8][size - 1 - i]) isReserved[8][size - 1 - i] = true;
-      if (!isReserved[size - 1 - i][8]) isReserved[size - 1 - i][8] = true;
+      isReserved[8][i] = true;
+      isReserved[i][8] = true;
+    }
+    // Top-right: row 8 cols (size-8)..(size-1)
+    for (let i = 0; i < 8; i++) {
+      isReserved[8][size - 1 - i] = true;
+    }
+    // Bottom-left: col 8 rows (size-7)..(size-1) (dark module at size-8 already reserved)
+    for (let i = 0; i < 7; i++) {
+      isReserved[size - 1 - i][8] = true;
     }
 
     return { matrix, isReserved, size };

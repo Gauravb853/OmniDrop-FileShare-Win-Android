@@ -11,6 +11,7 @@ process.env.PORT = TEST_PORT.toString();
 
 const { server } = require('../server/index.js');
 const config = require('../server/config.js');
+const transfer = require('../server/transfer.js');
 
 // Override download and temp dir for testing
 const testOutputDir = path.join(os.tmpdir(), 'omnidrop-test-downloads');
@@ -21,6 +22,9 @@ fs.mkdirSync(testTempDir, { recursive: true });
 config.downloadsDir = testOutputDir;
 config.tempDir = testTempDir;
 config.autoAccept = true;
+transfer.history = [];
+transfer.loadHistory();
+transfer.loadResumeIndex();
 
 // Helper: HTTP request wrapper
 function makeRequest(method, urlPath, headers = {}, body = null) {
@@ -363,7 +367,10 @@ async function runTests() {
     console.log('🎉 ALL 12 TESTS PASSED WITH ZERO ERRORS!');
     console.log('=================================================');
   } finally {
-    // Cleanup test artifacts
+    // Cleanup test artifacts and close keep-alive sockets immediately
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
     server.close();
     try {
       fs.rmSync(testOutputDir, { recursive: true, force: true });

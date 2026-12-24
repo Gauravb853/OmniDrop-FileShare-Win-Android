@@ -8,8 +8,10 @@ const sse = require('./sse.js');
 // Senior-grade filename sanitizer (cross-platform safe)
 function sanitizeFilename(name) {
   if (!name || typeof name !== 'string') return 'unnamed_file';
-  // Strip null bytes
-  name = name.replace(/\0/g, '');
+  // Strip ASCII control characters (including null bytes and CR/LF)
+  name = name.replace(/[\x00-\x1f]/g, '');
+  // Normalize backslashes to forward slashes so Windows traversal is stripped on all OSes
+  name = name.replace(/\\/g, '/');
   // Extract basename to prevent directory traversal
   name = path.basename(name);
   // Replace Windows illegal characters: < > : " / \ | ? *
@@ -31,13 +33,102 @@ function sanitizeFilename(name) {
   return name;
 }
 
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function isSafeId(id) {
+  return typeof id === 'string' && SAFE_ID_REGEX.test(id);
+}
+
+function computeResumeFingerprint(fileName, fileSize, lastModified, isStaged) {
+  const raw = `${fileName}|${Number(fileSize) || 0}|${Number(lastModified) || 0}|${isStaged ? 'staged' : 'direct'}`;
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
 class TransferManager {
   constructor() {
     this.activeTransfers = new Map(); // transferId -> transfer object
+    this.cancelledTransferIds = new Set(); // bounded set to prevent resurrection by in-flight chunks
     this.stagedFiles = new Map();     // fileId -> staged file metadata
+    this.resumeIndex = new Map();     // fingerprint -> { transferId, fileId, partPath, fileName, fileSize, lastModified, isStaged, bytesReceived, updatedAt }
     this.history = [];
-    this.historyFile = path.join(config.downloadsDir, '.history.json');
     this.loadHistory();
+    this.loadResumeIndex();
+  }
+
+  get historyFile() {
+    return path.join(config.downloadsDir, '.history.json');
+  }
+
+  get resumeIndexFile() {
+    return path.join(config.tempDir, '.resume-index.json');
+  }
+
+  loadResumeIndex() {
+    this.resumeIndex = new Map();
+    try {
+      if (fs.existsSync(this.resumeIndexFile)) {
+        const raw = fs.readFileSync(this.resumeIndexFile, 'utf8');
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object') {
+          for (const [k, v] of Object.entries(obj)) {
+            if (v && typeof v === 'object' && v.partPath) {
+              this.resumeIndex.set(k, v);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      this.resumeIndex = new Map();
+    }
+  }
+
+  saveResumeIndex() {
+    try {
+      if (!fs.existsSync(config.tempDir)) {
+        fs.mkdirSync(config.tempDir, { recursive: true });
+      }
+      const obj = {};
+      for (const [k, v] of this.resumeIndex.entries()) {
+        obj[k] = v;
+      }
+      fs.writeFileSync(this.resumeIndexFile, JSON.stringify(obj, null, 2));
+    } catch (e) {}
+  }
+
+  removeResumeEntry(fingerprint) {
+    if (!fingerprint) return;
+    if (this.resumeIndex.delete(fingerprint)) {
+      this.saveResumeIndex();
+    }
+  }
+
+  getResumableOffset(fingerprint, fileSize) {
+    if (!fingerprint || !fileSize || fileSize <= 0) return null;
+    const entry = this.resumeIndex.get(fingerprint);
+    if (!entry || !entry.partPath) return null;
+    const resolvedTemp = path.resolve(config.tempDir);
+    const resolvedPart = path.resolve(entry.partPath);
+    if (!resolvedPart.startsWith(resolvedTemp + path.sep) || !fs.existsSync(resolvedPart)) {
+      this.removeResumeEntry(fingerprint);
+      return null;
+    }
+    try {
+      const partSize = fs.statSync(resolvedPart).size;
+      const verifiedBytes = Math.min(Number(entry.bytesReceived) || 0, partSize);
+      if (verifiedBytes > 0 && verifiedBytes < fileSize) {
+        return { entry, partPath: resolvedPart, bytesReceived: verifiedBytes };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  rememberCancelled(transferId) {
+    if (!transferId) return;
+    this.cancelledTransferIds.add(transferId);
+    if (this.cancelledTransferIds.size > 500) {
+      const oldest = this.cancelledTransferIds.values().next().value;
+      this.cancelledTransferIds.delete(oldest);
+    }
   }
 
   loadHistory() {
@@ -90,21 +181,69 @@ class TransferManager {
 
   createTransfer(senderId, senderName, targetId, files, isStaged = false, direction = null, senderType = 'windows') {
     const transferId = crypto.randomUUID();
-    const sanitizedFiles = (files || []).map(f => ({
-      id: f.id || crypto.randomUUID(),
-      name: sanitizeFilename(f.name),
-      originalName: f.name || 'unnamed_file',
-      size: Number(f.size) || 0,
-      type: f.type || 'application/octet-stream',
-      bytesReceived: 0,
-      status: 'pending',
-      downloadUrl: `/api/transfer/download/${transferId}/${f.id || ''}`,
-      startTime: null,
-      endTime: null,
-    }));
+    const stagedFlag = !!isStaged;
+    const sanitizedFiles = (files || []).map(f => {
+      const fileId = isSafeId(f.id) ? f.id : crypto.randomUUID();
+      const safeName = sanitizeFilename(f.name);
+      const size = Math.max(0, Number(f.size) || 0);
+      const lastModified = Number(f.lastModified) || 0;
+      const fingerprint = f.lastModified !== undefined
+        ? computeResumeFingerprint(safeName, size, lastModified, stagedFlag)
+        : null;
+
+      let bytesReceived = 0;
+      if (fingerprint) {
+        const resumable = this.getResumableOffset(fingerprint, size);
+        if (resumable) {
+          const newPartPath = path.join(config.tempDir, `${transferId}_${fileId}.part`);
+          if (resumable.partPath !== newPartPath) {
+            try {
+              if (fs.existsSync(newPartPath)) fs.unlinkSync(newPartPath);
+              fs.renameSync(resumable.partPath, newPartPath);
+            } catch (e) {
+              try {
+                fs.copyFileSync(resumable.partPath, newPartPath);
+                fs.unlinkSync(resumable.partPath);
+              } catch (copyErr) {}
+            }
+          }
+          if (fs.existsSync(newPartPath)) {
+            bytesReceived = Math.min(resumable.bytesReceived, fs.statSync(newPartPath).size);
+            this.resumeIndex.set(fingerprint, {
+              transferId,
+              fileId,
+              partPath: newPartPath,
+              fileName: safeName,
+              fileSize: size,
+              lastModified,
+              isStaged: stagedFlag,
+              bytesReceived,
+              updatedAt: Date.now(),
+            });
+            this.saveResumeIndex();
+          }
+        }
+      }
+
+      return {
+        id: fileId,
+        name: safeName,
+        originalName: f.name || 'unnamed_file',
+        size,
+        lastModified,
+        fingerprint,
+        type: f.type || 'application/octet-stream',
+        bytesReceived,
+        status: 'pending',
+        downloadUrl: `/api/transfer/download/${transferId}/${fileId}`,
+        startTime: null,
+        endTime: null,
+      };
+    });
 
     const totalBytes = sanitizedFiles.reduce((acc, f) => acc + f.size, 0);
-    const resolvedDirection = direction || (isStaged ? 'pc_to_phone' : 'phone_to_pc');
+    const resumedBytes = sanitizedFiles.reduce((acc, f) => acc + f.bytesReceived, 0);
+    const resolvedDirection = direction || (stagedFlag ? 'pc_to_phone' : 'phone_to_pc');
 
     const transfer = {
       id: transferId,
@@ -113,16 +252,16 @@ class TransferManager {
       targetId,
       files: sanitizedFiles,
       totalBytes,
-      bytesTransferred: 0,
+      bytesTransferred: resumedBytes,
       status: config.autoAccept ? 'accepted' : 'awaiting_approval',
-      isStaged: !!isStaged,
+      isStaged: stagedFlag,
       direction: resolvedDirection,
       senderType,
       createdAt: Date.now(),
       speed: 0,
       eta: 0,
       lastProgressUpdate: Date.now(),
-      lastBytesTransferred: 0,
+      lastBytesTransferred: resumedBytes,
     };
 
     this.activeTransfers.set(transferId, transfer);
@@ -144,12 +283,9 @@ class TransferManager {
       if (targetId) {
         sse.sendTo(targetId, 'TRANSFER_REQUEST', requestPayload);
       } else {
-        // Strictly exclude sender ID, and any client of the same device type (e.g., windows sender will never broadcast to windows clients)
-        sse.broadcastFiltered('TRANSFER_REQUEST', requestPayload, (id, client) => {
-          if (id === senderId) return false;
-          if (client.peerInfo && client.peerInfo.type === senderType) return false;
-          if (client.peerInfo && client.peerInfo.name === transfer.senderName) return false;
-          return true;
+        // Exclude only the sender client so any other device (PC, Mac, Linux, Android, iOS) can receive
+        sse.broadcastFiltered('TRANSFER_REQUEST', requestPayload, (id) => {
+          return id !== senderId;
         });
       }
     }
@@ -174,6 +310,7 @@ class TransferManager {
         declinedByName: peerName || 'Peer Device',
         files: transfer.files.map(f => f.name),
       });
+      this.rememberCancelled(transferId);
       this.cleanupTransferTempFiles(transferId, transfer.files);
       this.activeTransfers.delete(transferId);
     }
@@ -185,6 +322,7 @@ class TransferManager {
     if (!transfer) return null;
 
     transfer.status = 'cancelled';
+    this.rememberCancelled(transferId);
 
     // Broadcast cancellation to BOTH sender and receiver
     sse.broadcast('TRANSFER_CANCELLED', {
@@ -200,6 +338,7 @@ class TransferManager {
   }
 
   cleanupTransferTempFiles(transferId, files = []) {
+    let indexChanged = false;
     for (const f of files) {
       const partPath = path.join(config.tempDir, `${transferId}_${f.id}.part`);
       const stagedPath = path.join(config.tempDir, `${transferId}_${f.id}.staged`);
@@ -209,7 +348,11 @@ class TransferManager {
       if (fs.existsSync(stagedPath)) {
         try { fs.unlinkSync(stagedPath); } catch (e) {}
       }
+      if (f.fingerprint && this.resumeIndex.delete(f.fingerprint)) {
+        indexChanged = true;
+      }
     }
+    if (indexChanged) this.saveResumeIndex();
   }
 
   getTransfer(transferId) {
@@ -230,20 +373,81 @@ class TransferManager {
   }
 
   async handleChunk(req, res) {
+    const sendChunkJson = (status, payload) => {
+      if (res.headersSent) return;
+      res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      });
+      res.end(JSON.stringify(payload));
+    };
+
     const transferId = req.headers['x-transfer-id'];
     const fileId = req.headers['x-file-id'];
-    const rawFileName = req.headers['x-file-name'] ? decodeURIComponent(req.headers['x-file-name']) : 'file';
+
+    if (!isSafeId(transferId) || !isSafeId(fileId)) {
+      return sendChunkJson(400, { success: false, error: 'Invalid transfer or file ID' });
+    }
+
+    if (this.cancelledTransferIds.has(transferId)) {
+      req.resume();
+      return sendChunkJson(410, { success: false, error: 'Transfer was cancelled or rejected' });
+    }
+
+    let rawFileName = 'file';
+    if (req.headers['x-file-name']) {
+      try {
+        rawFileName = decodeURIComponent(req.headers['x-file-name']);
+      } catch (e) {
+        return sendChunkJson(400, { success: false, error: 'Malformed x-file-name header' });
+      }
+    }
+
     const fileName = sanitizeFilename(rawFileName);
-    const fileSize = parseInt(req.headers['x-file-size'] || '0', 10);
+    const fileSize = Math.max(0, parseInt(req.headers['x-file-size'] || '0', 10) || 0);
     const chunkIndex = parseInt(req.headers['x-chunk-index'] || '0', 10);
-    const totalChunks = parseInt(req.headers['x-total-chunks'] || '1', 10);
+    const totalChunks = Math.max(1, parseInt(req.headers['x-total-chunks'] || '1', 10) || 1);
     const chunkOffset = parseInt(req.headers['x-chunk-offset'] || '0', 10);
+    if (!Number.isInteger(chunkOffset) || chunkOffset < 0) {
+      return sendChunkJson(400, { success: false, error: 'Invalid x-chunk-offset header' });
+    }
     const isLast = req.headers['x-is-last'] === 'true' || chunkIndex === totalChunks - 1;
 
     let transfer = this.activeTransfers.get(transferId);
     if (!transfer) {
-      transfer = this.createTransfer('unknown', 'Direct Device', null, [{ id: fileId, name: fileName, size: fileSize }]);
-      transfer.status = 'accepted';
+      const resolvedDirection = req.headers['x-is-staged'] === 'true' ? 'pc_to_phone' : 'phone_to_pc';
+      transfer = {
+        id: transferId,
+        senderId: 'unknown',
+        senderName: 'Direct Device',
+        targetId: null,
+        files: [{
+          id: fileId,
+          name: fileName,
+          originalName: rawFileName,
+          size: fileSize,
+          type: 'application/octet-stream',
+          bytesReceived: 0,
+          status: 'pending',
+          downloadUrl: `/api/transfer/download/${transferId}/${fileId}`,
+          startTime: null,
+          endTime: null,
+        }],
+        totalBytes: fileSize,
+        bytesTransferred: 0,
+        status: 'accepted',
+        isStaged: req.headers['x-is-staged'] === 'true',
+        direction: resolvedDirection,
+        senderType: resolvedDirection === 'pc_to_phone' ? 'windows' : 'android',
+        createdAt: Date.now(),
+        speed: 0,
+        eta: 0,
+        lastProgressUpdate: Date.now(),
+        lastBytesTransferred: 0,
+      };
+      this.activeTransfers.set(transferId, transfer);
     }
 
     let fileRecord = transfer.files.find(f => f.id === fileId);
@@ -266,6 +470,10 @@ class TransferManager {
     }
 
     const partPath = path.join(config.tempDir, `${transferId}_${fileId}.part`);
+    const resolvedTempDir = path.resolve(config.tempDir);
+    if (!path.resolve(partPath).startsWith(resolvedTempDir + path.sep)) {
+      return sendChunkJson(400, { success: false, error: 'Invalid temp file path' });
+    }
 
     try {
       // Ensure part file exists before opening with r+
@@ -279,21 +487,55 @@ class TransferManager {
       await new Promise((resolve, reject) => {
         const writeStream = fs.createWriteStream(partPath, { flags: 'r+', start: chunkOffset });
         let chunkBytes = 0;
+        let settled = false;
+
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          writeStream.destroy();
+          reject(err);
+        };
 
         req.on('data', chunk => {
           chunkBytes += chunk.length;
         });
 
-        req.pipe(writeStream);
+        req.on('aborted', () => fail(new Error('Upload aborted by client')));
+        req.on('error', fail);
+        writeStream.on('error', fail);
 
         writeStream.on('finish', () => {
-          fileRecord.bytesReceived = chunkOffset + chunkBytes;
+          if (settled) return;
+          settled = true;
+          fileRecord.bytesReceived = Math.max(fileRecord.bytesReceived, chunkOffset + chunkBytes);
           resolve();
         });
 
-        writeStream.on('error', reject);
-        req.on('error', reject);
+        req.pipe(writeStream);
       });
+
+      // Re-check cancellation in case transfer was cancelled while this chunk was streaming
+      if (this.cancelledTransferIds.has(transferId) || !this.activeTransfers.has(transferId)) {
+        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (e) {}
+        if (fileRecord.fingerprint) this.removeResumeEntry(fileRecord.fingerprint);
+        return sendChunkJson(410, { success: false, error: 'Transfer was cancelled or rejected' });
+      }
+
+      // Persist verified chunk progress for resume if connection drops before completion
+      if (fileRecord.fingerprint && !isLast && fileRecord.bytesReceived < fileRecord.size) {
+        this.resumeIndex.set(fileRecord.fingerprint, {
+          transferId,
+          fileId,
+          partPath,
+          fileName: fileRecord.name,
+          fileSize: fileRecord.size,
+          lastModified: fileRecord.lastModified || 0,
+          isStaged: transfer.isStaged || req.headers['x-is-staged'] === 'true',
+          bytesReceived: fileRecord.bytesReceived,
+          updatedAt: Date.now(),
+        });
+        this.saveResumeIndex();
+      }
 
       // Update transfer progress
       const now = Date.now();
@@ -337,12 +579,22 @@ class TransferManager {
 
       // Check for file completion
       if (isLast || fileRecord.bytesReceived >= fileRecord.size) {
-        fileRecord.status = 'completed';
         fileRecord.endTime = Date.now();
-
-        const isStagedTransfer = transfer.isStaged || req.headers['x-is-staged'] === 'true';
+        // Trim any extra bytes left behind by a previously aborted partial chunk write
+        if (fileRecord.size > 0 && fs.existsSync(partPath)) {
+          try {
+            if (fs.statSync(partPath).size > fileRecord.size) {
+              fs.truncateSync(partPath, fileRecord.size);
+            }
+          } catch (e) {}
+        }
+        // Clear persistent resume entry now that the file is complete
+        if (fileRecord.fingerprint) {
+          this.removeResumeEntry(fileRecord.fingerprint);
+        }
 
         if (isStagedTransfer) {
+          fileRecord.status = 'staged';
           // File was uploaded from PC to local staging area for Phone to download!
           // Rename part file to .staged in temp dir
           const stagedPath = path.join(config.tempDir, `${transferId}_${fileId}.staged`);
@@ -369,14 +621,13 @@ class TransferManager {
           if (transfer.targetId) {
             sse.sendTo(transfer.targetId, 'FILE_READY_FOR_DOWNLOAD', readyPayload);
           } else {
-            sse.broadcastFiltered('FILE_READY_FOR_DOWNLOAD', readyPayload, (id, client) => {
-              if (id === transfer.senderId) return false;
-              if (client.peerInfo && client.peerInfo.type === 'windows') return false;
-              if (client.peerInfo && client.peerInfo.name === transfer.senderName) return false;
-              return true;
+            // Exclude only the sender client so any other device can download the staged file
+            sse.broadcastFiltered('FILE_READY_FOR_DOWNLOAD', readyPayload, (id) => {
+              return id !== transfer.senderId;
             });
           }
         } else {
+          fileRecord.status = 'completed';
           // Standard upload from Mobile Phone to PC! Destination is PC Downloads.
           if (!fs.existsSync(config.downloadsDir)) {
             fs.mkdirSync(config.downloadsDir, { recursive: true });
@@ -423,22 +674,21 @@ class TransferManager {
         }
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      sendChunkJson(200, {
         success: true,
         bytesReceived: fileRecord.bytesReceived,
-        isComplete: fileRecord.status === 'completed',
-      }));
+        isComplete: fileRecord.status === 'completed' || fileRecord.status === 'staged',
+      });
     } catch (err) {
       console.error('Error handling chunk:', err);
       fileRecord.status = 'error';
       sse.broadcast('TRANSFER_ERROR', { transferId, fileId, error: err.message });
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: false, error: err.message }));
+      sendChunkJson(500, { success: false, error: err.message });
     }
   }
 
   getFileStatus(transferId, fileId) {
+    if (!isSafeId(transferId) || !isSafeId(fileId)) return null;
     const transfer = this.activeTransfers.get(transferId);
     if (!transfer) return null;
     const file = transfer.files.find(f => f.id === fileId);
@@ -452,19 +702,23 @@ class TransferManager {
       } catch (e) {}
     }
 
+    // Report only verified completed bytes so resume never skips a partially written failed chunk
+    const verifiedBytes = file.bytesReceived > 0 ? Math.min(file.bytesReceived, partSize) : 0;
+
     return {
       transferId,
       fileId,
       fileName: file.name,
       totalSize: file.size,
-      bytesReceived: Math.max(file.bytesReceived, partSize),
+      bytesReceived: verifiedBytes,
       status: file.status,
     };
   }
 
   stageFileForDownload(filePath) {
-    if (!fs.existsSync(filePath)) return null;
+    if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) return null;
     const stats = fs.statSync(filePath);
+    if (!stats.isFile()) return null;
     const id = crypto.randomUUID();
     const record = {
       id,

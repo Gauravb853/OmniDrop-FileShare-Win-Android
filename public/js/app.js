@@ -17,6 +17,8 @@
     clientId: getOrCreateClientId(),
     deviceName: localStorage.getItem('omnidrop_deviceName') || '',
     deviceType: /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 'android' : 'windows',
+    isHost: false,
+    dismissedHotspotUrls: new Set(),
     selectedFiles: [],
     currentTransfer: null,
     stagedFiles: [],
@@ -44,8 +46,10 @@
     tabs: document.querySelectorAll('.nav-tab'),
     tabContents: document.querySelectorAll('.tab-content'),
     deviceNameInput: document.getElementById('deviceNameInput'),
+    deviceIcon: document.getElementById('deviceIcon'),
     connectionPill: document.getElementById('connectionPill'),
     primaryIpBadge: document.getElementById('primaryIpBadge'),
+    primaryPortBadge: document.getElementById('primaryPortBadge'),
     qrContainer: document.getElementById('qrContainer'),
     qrCodeImg: document.getElementById('qrCodeImg'),
     qrUrlText: document.getElementById('qrUrlText'),
@@ -54,6 +58,12 @@
     scannerVideo: document.getElementById('scannerVideo'),
     btnScanQR: document.getElementById('btnScanQR'),
     btnCloseCamera: document.getElementById('btnCloseCamera'),
+    hotspotQrModal: document.getElementById('hotspotQrModal'),
+    hotspotQrTitle: document.getElementById('hotspotQrTitle'),
+    hotspotQrMessage: document.getElementById('hotspotQrMessage'),
+    hotspotQrImg: document.getElementById('hotspotQrImg'),
+    hotspotQrUrl: document.getElementById('hotspotQrUrl'),
+    btnCloseHotspotQr: document.getElementById('btnCloseHotspotQr'),
     dropZone: document.getElementById('dropZone'),
     fileInput: document.getElementById('fileInput'),
     fileQueueList: document.getElementById('fileQueueList'),
@@ -102,6 +112,9 @@
     btnOpenHotspot: document.getElementById('btnOpenHotspot'),
     btnOpenBtSettings: document.getElementById('btnOpenBtSettings'),
     btnWebBluetoothScan: document.getElementById('btnWebBluetoothScan'),
+    alreadyConnectedNotice: document.getElementById('alreadyConnectedNotice'),
+    mobileHotspotHint: document.getElementById('mobileHotspotHint'),
+    mobileBluetoothHint: document.getElementById('mobileBluetoothHint'),
     bluetoothStatus: document.getElementById('bluetoothStatus'),
     autoAcceptToggle: document.getElementById('autoAcceptToggle'),
     downloadsDirInput: document.getElementById('downloadsDirInput'),
@@ -112,16 +125,13 @@
 
   // Generate or restore friendly device name
   function initDeviceName() {
-    if (!state.deviceName) {
-      if (state.deviceType === 'android') {
-        const brands = ['Galaxy S24', 'Pixel 9', 'OnePlus 12', 'Xiaomi 14', 'Android Phone'];
-        state.deviceName = brands[Math.floor(Math.random() * brands.length)];
-      } else {
-        state.deviceName = 'Windows PC';
-      }
+    const legacyFakeNames = ['Galaxy S24', 'Pixel 9', 'OnePlus 12', 'Xiaomi 14', 'Android Phone'];
+    if (!state.deviceName || (state.deviceType === 'android' && legacyFakeNames.includes(state.deviceName))) {
+      state.deviceName = state.deviceType === 'android' ? 'Phone' : 'Windows PC';
       localStorage.setItem('omnidrop_deviceName', state.deviceName);
     }
     if (el.deviceNameInput) el.deviceNameInput.value = state.deviceName;
+    if (el.deviceIcon) el.deviceIcon.textContent = state.deviceType === 'android' ? '📱' : '💻';
   }
 
   // Tab switching
@@ -152,45 +162,135 @@
       if (el.primaryIpBadge) {
         el.primaryIpBadge.textContent = data.network.primary.address;
       }
+      if (el.primaryPortBadge && data.port) {
+        el.primaryPortBadge.textContent = data.port;
+      }
 
       if (el.qrUrlText) {
         el.qrUrlText.textContent = data.network.primary.url;
       }
 
       // Populate network interface selector
-      if (el.networkSelect) {
-        el.networkSelect.innerHTML = '';
-        data.network.all.forEach(net => {
-          const opt = document.createElement('option');
-          opt.value = net.url;
-          opt.textContent = `${net.name} (${net.address}) - ${net.type.toUpperCase()}`;
-          if (net.address === data.network.primary.address) opt.selected = true;
-          el.networkSelect.appendChild(opt);
-        });
+      populateNetworkInfo(data.network);
 
-        el.networkSelect.addEventListener('change', () => {
-          updateQR(el.networkSelect.value);
-        });
-      }
+      state.isHost = typeof data.isHost === 'boolean' ? data.isHost : (state.deviceType === 'windows');
+      const isHost = state.isHost;
+      if (el.pcDownloadsGroup) el.pcDownloadsGroup.style.display = isHost ? 'block' : 'none';
+      if (el.mobileDownloadsGroup) el.mobileDownloadsGroup.style.display = isHost ? 'none' : 'block';
+      if (el.mobileSavePathBadge) el.mobileSavePathBadge.style.display = isHost ? 'none' : 'block';
 
-      updateQR(data.network.primary.url);
-
-      const isDesktop = state.deviceType === 'windows';
-      if (el.pcDownloadsGroup) el.pcDownloadsGroup.style.display = isDesktop ? 'block' : 'none';
-      if (el.mobileDownloadsGroup) el.mobileDownloadsGroup.style.display = isDesktop ? 'none' : 'block';
-      if (el.mobileSavePathBadge) el.mobileSavePathBadge.style.display = isDesktop ? 'none' : 'block';
-
-      // Only display the PC downloads path if this is a desktop client
-      if (isDesktop && el.downloadsDirInput && data.config.downloadsDir) {
+      // Only display the server PC downloads path on the host device itself
+      if (isHost && el.downloadsDirInput && data.config.downloadsDir) {
         el.downloadsDirInput.value = data.config.downloadsDir;
       }
       if (el.autoAcceptToggle) {
         el.autoAcceptToggle.checked = !!data.config.autoAccept;
       }
 
+      // Immediately show QR prompt on host PC if a hotspot is already active (PC or phone hotspot)
+      updateConnectionMethodStates();
+      if (isHost && data.network.hotspot && data.network.hotspot.active) {
+        maybeShowHotspotQrModal(data.network);
+      }
+
       updateDiscoveredPeers(data.discoveredPeers || []);
     } catch (err) {
       console.warn('System info load error:', err);
+    }
+  }
+
+  function populateNetworkInfo(netInfo) {
+    if (!netInfo || !netInfo.primary) return;
+    if (el.primaryIpBadge) {
+      el.primaryIpBadge.textContent = netInfo.primary.address;
+    }
+    if (el.primaryPortBadge && netInfo.port) {
+      el.primaryPortBadge.textContent = netInfo.port;
+    }
+    if (el.networkSelect) {
+      el.networkSelect.innerHTML = '';
+      (netInfo.all || []).forEach(net => {
+        const opt = document.createElement('option');
+        opt.value = net.url;
+        opt.textContent = `${net.name} (${net.address}) - ${net.type.toUpperCase()}`;
+        if (net.address === netInfo.primary.address) opt.selected = true;
+        el.networkSelect.appendChild(opt);
+      });
+    }
+    updateQR(netInfo.primary.url);
+  }
+
+  function hasAnyOtherPeerConnected() {
+    return (state.peers || []).some(p => p.id !== state.clientId);
+  }
+
+  function hasRemotePeerConnected() {
+    return (state.peers || []).some(p => p.id !== state.clientId && !p.isHost);
+  }
+
+  function updateConnectionMethodStates(forceConnected = null) {
+    const isConnected = forceConnected === null ? hasAnyOtherPeerConnected() : !!forceConnected;
+    const isHost = !!state.isHost;
+
+    // Hide Windows-only buttons on phones / non-host devices
+    [el.btnOpenHotspot, el.btnLaunchBluetooth, el.btnOpenBtSettings].forEach(btn => {
+      if (!btn) return;
+      btn.style.display = isHost ? 'inline-flex' : 'none';
+      btn.disabled = isConnected;
+    });
+
+    if (el.mobileHotspotHint) {
+      el.mobileHotspotHint.style.display = isHost ? 'none' : 'block';
+    }
+    if (el.mobileBluetoothHint) {
+      el.mobileBluetoothHint.style.display = isHost ? 'none' : 'block';
+    }
+    if (el.btnWebBluetoothScan) {
+      el.btnWebBluetoothScan.disabled = isConnected;
+    }
+    if (el.btnScanQR) {
+      el.btnScanQR.disabled = isConnected;
+    }
+    if (el.alreadyConnectedNotice) {
+      el.alreadyConnectedNotice.style.display = isConnected ? 'block' : 'none';
+    }
+  }
+
+  function maybeShowHotspotQrModal(netInfo, forceSwitch = false) {
+    if (!state.isHost || !el.hotspotQrModal || !netInfo || !netInfo.primary) return;
+    if (netInfo.primary.type === 'localhost') return;
+    if (hasRemotePeerConnected()) return;
+
+    const targetUrl = (netInfo.hotspot && netInfo.hotspot.active && netInfo.hotspot.url)
+      ? netInfo.hotspot.url
+      : netInfo.primary.url;
+
+    if (!forceSwitch && state.dismissedHotspotUrls.has(targetUrl)) return;
+
+    const source = netInfo.hotspot && netInfo.hotspot.active ? netInfo.hotspot.source : null;
+    if (el.hotspotQrTitle) {
+      el.hotspotQrTitle.textContent = source === 'pc_hotspot'
+        ? 'Laptop Hotspot Active'
+        : source === 'phone_hotspot'
+          ? 'Connected to Phone Hotspot'
+          : 'Network Connected — Pair Your Phone';
+    }
+    if (el.hotspotQrMessage) {
+      el.hotspotQrMessage.textContent = 'Scan this QR code on your phone camera to open OmniDrop and start sharing.';
+    }
+    if (el.hotspotQrImg) {
+      el.hotspotQrImg.src = `/api/qr?url=${encodeURIComponent(targetUrl)}`;
+    }
+    if (el.hotspotQrUrl) {
+      el.hotspotQrUrl.textContent = targetUrl;
+    }
+    el.hotspotQrModal.dataset.url = targetUrl;
+    el.hotspotQrModal.classList.add('active');
+  }
+
+  function hideHotspotQrModal() {
+    if (el.hotspotQrModal) {
+      el.hotspotQrModal.classList.remove('active');
     }
   }
 
@@ -229,9 +329,9 @@
         <div class="peer-avatar">${icon}</div>
         <div class="peer-details">
           <div class="peer-name">${escapeHtml(peer.name)}</div>
-          <div class="peer-meta">${escapeHtml(peer.type.toUpperCase())} &bull; ${peer.ip || 'Connected'}</div>
+          <div class="peer-meta">${escapeHtml((peer.type || 'unknown').toUpperCase())} &bull; ${escapeHtml(peer.ip || 'Connected')}</div>
         </div>
-        <button class="btn btn-sm btn-outline send-to-peer-btn" data-peer-id="${peer.id}">Send Files</button>
+        <button class="btn btn-sm btn-outline send-to-peer-btn" data-peer-id="${escapeHtml(peer.id)}">Send Files</button>
       `;
 
       card.querySelector('.send-to-peer-btn').addEventListener('click', () => {
@@ -345,14 +445,16 @@
   async function startUpload(targetPeerId = null) {
     if (state.selectedFiles.length === 0) return;
 
-    // If target not explicitly set, auto-target the remote connected peer (e.g. phone)
+    // If target not explicitly set, auto-target the first remote connected peer
     if (!targetPeerId && state.peers && state.peers.length > 0) {
       const remotePeer = state.peers.find(p => p.id !== state.clientId);
       if (remotePeer) targetPeerId = remotePeer.id;
     }
 
-    const isDesktop = state.deviceType === 'windows';
-    const isStaged = isDesktop; // When PC sends to phone, stage file so phone downloads it directly!
+    // Stage when the sender is the host PC, or when sending between two remote devices (e.g., Phone->Phone, PC->PC)
+    // Stream directly into host downloadsDir when a remote device sends to the host PC (or no peer browser is open)
+    const targetPeer = targetPeerId ? state.peers.find(p => p.id === targetPeerId) : null;
+    const isStaged = state.isHost || (!!targetPeer && !targetPeer.isHost);
 
     try {
       state.isCurrentlySending = true;
@@ -375,11 +477,6 @@
       state.activeTransferId = transferId;
 
       receiver.acquireWakeLock(); // Prevent sleep during transfer
-
-      // Wire cancel button directly to active transfer
-      if (el.btnCancelTransfer) {
-        el.btnCancelTransfer.onclick = cancelActiveTransfer;
-      }
 
       // Step 2: WAIT FOR RECIPIENT TO ACCEPT OR DECLINE (Before any file chunks are transmitted)
       if (!session.autoAccepted) {
@@ -444,14 +541,22 @@
         const file = filesToUpload[i];
         const meta = session.files[i];
 
+        const resumedBytes = meta.resumeOffset || 0;
+        const initialPercent = resumedBytes > 0 && file.size > 0
+          ? Math.min(100, (resumedBytes / file.size) * 100).toFixed(1)
+          : 0;
+        if (resumedBytes > 0) {
+          showToast(`Resuming ${file.name} from ${formatBytes(resumedBytes)}...`, 'info');
+        }
+
         updateTransferModalStatus(
           '📤 Sending',
           isStaged ? `Preparing ${file.name} (${i + 1}/${filesToUpload.length})...` : `Sending File ${i + 1} of ${filesToUpload.length}`,
           file.name,
-          0,
-          0,
+          initialPercent,
+          resumedBytes,
           file.size,
-          'Preparing...',
+          resumedBytes > 0 ? 'Resuming...' : 'Preparing...',
           '--:--'
         );
 
@@ -539,16 +644,20 @@
       state.activeTransferId = null;
       renderQueue();
       loadHistory();
-      showToast(isStaged ? 'Files sent successfully to mobile phone!' : 'Files sent successfully to PC!', 'success');
+      showToast(isStaged ? 'Files sent successfully to peer device!' : 'Files sent successfully to host PC!', 'success');
     } catch (err) {
       console.error('Upload error:', err);
       receiver.releaseWakeLock();
       hideTransferModal();
       state.activeTransferId = null;
-      state.selectedFiles = [];
-      renderQueue();
-      if (!err.message.includes('cancelled') && !err.message.includes('declined') && !err.message.includes('Declined')) {
-        showToast('Upload error: ' + err.message, 'error');
+      const wasCancelledOrDeclined = err.message.includes('cancelled') || err.message.includes('declined') || err.message.includes('Declined');
+      if (wasCancelledOrDeclined) {
+        state.selectedFiles = [];
+        renderQueue();
+      } else {
+        // Keep unfinished files in queue so user can click Send to resume from the last completed chunk
+        renderQueue();
+        showToast('Upload interrupted: ' + err.message + '. Click Send to resume from where it stopped.', 'error');
       }
     } finally {
       state.isCurrentlySending = false;
@@ -565,6 +674,9 @@
     renderQueue();
 
     if (tId) {
+      sender.cancel(tId);
+      state.activeTransferId = null;
+
       try {
         await fetch('/api/transfer/cancel', {
           method: 'POST',
@@ -575,9 +687,6 @@
           }),
         });
       } catch (e) {}
-
-      sender.cancel(tId);
-      state.activeTransferId = null;
     }
 
     showToast('You cancelled the transfer.', 'warning');
@@ -646,14 +755,10 @@
   const handledTransferIds = new Set(); // Prevent duplicate popups from SSE reconnects
 
   function handleIncomingRequest(data) {
-    // Multi-layer shield: Never show incoming prompt to sender or inappropriate device type
+    // Never show incoming prompt back to the sending client
     if (state.sentTransferIds.has(data.transferId)) return;
     if (data.senderId && data.senderId === state.clientId) return;
     if (state.isCurrentlySending) return;
-    if (data.senderName && state.deviceName && data.senderName.trim().toLowerCase() === state.deviceName.trim().toLowerCase()) return;
-    if (data.direction === 'pc_to_phone' && state.deviceType === 'windows') return;
-    if (data.direction === 'phone_to_pc' && state.deviceType === 'android') return;
-    if (state.deviceType === 'windows' && (!data.direction || data.direction === 'pc_to_phone')) return;
     // Deduplication: ignore if we've already shown a popup for this exact transferId
     if (handledTransferIds.has(data.transferId)) return;
     handledTransferIds.add(data.transferId);
@@ -797,11 +902,27 @@
         el.connectionPill.textContent = 'Reconnecting...';
         el.connectionPill.className = 'badge badge-warning';
       }
+      updateConnectionMethodStates(false);
     });
 
     receiver.on('PEERS_UPDATE', data => {
       state.peers = data.peers || [];
       renderPeers();
+      updateConnectionMethodStates();
+      // Auto-dismiss hotspot QR prompt once a remote phone/device connects
+      if (hasRemotePeerConnected()) {
+        hideHotspotQrModal();
+      }
+    });
+
+    receiver.on('NETWORK_CHANGED', data => {
+      if (data && data.network) {
+        if (state.info) state.info.network = data.network;
+        populateNetworkInfo(data.network);
+        if (state.isHost && (data.promptQR || (data.hotspot && data.hotspot.active))) {
+          maybeShowHotspotQrModal(data.network, false);
+        }
+      }
     });
 
     receiver.on('DISCOVERED_PEER', data => {
@@ -809,23 +930,18 @@
     });
 
     receiver.on('TRANSFER_REQUEST', data => {
-      // Multi-layer shield: Never show incoming prompt to sender or inappropriate device type
+      // Never show incoming prompt back to the sending client
       if (state.sentTransferIds.has(data.transferId)) return;
       if (data.senderId && data.senderId === state.clientId) return;
       if (state.isCurrentlySending) return;
-      if (data.senderName && state.deviceName && data.senderName.trim().toLowerCase() === state.deviceName.trim().toLowerCase()) return;
-      if (data.direction === 'pc_to_phone' && state.deviceType === 'windows') return;
-      if (data.direction === 'phone_to_pc' && state.deviceType === 'android') return;
-      if (state.deviceType === 'windows' && (!data.direction || data.direction === 'pc_to_phone')) return;
 
       handleIncomingRequest(data);
     });
 
     receiver.on('FILE_READY_FOR_DOWNLOAD', data => {
-      // Receiver downloads this staged file from the PC
+      // Any non-sending peer device (PC, Mac, Linux, Android, iOS) downloads staged files
       if (state.sentTransferIds.has(data.transferId)) return;
       if (state.isCurrentlySending) return;
-      if (state.deviceType === 'windows') return;
 
       state.activeTransferId = data.transferId;
       showTransferModal(
@@ -929,11 +1045,11 @@
       receiver.playSound('success');
       loadHistory();
 
-      const isDesktop = state.deviceType === 'windows';
+      const isHost = state.isHost;
       if (state.isCurrentlySending || state.sentTransferIds.has(data.transferId)) {
         showToast(`Sent ${data.fileName} successfully!`, 'success');
       } else {
-        const destHint = isDesktop ? '' : ' (saved to Downloads folder)';
+        const destHint = isHost ? '' : ' (saved to Downloads folder)';
         showToast(`Received: ${data.fileName} (${formatBytes(data.size || data.fileSize)})${destHint}!`, 'success');
         hideTransferModal();
         state.activeTransferId = null;
@@ -981,7 +1097,7 @@
           <div class="offered-name">${escapeHtml(file.name)}</div>
           <div class="offered-size">${formatBytes(file.size)}</div>
         </div>
-        <a href="${file.url}" download="${escapeHtml(file.name)}" class="btn btn-sm btn-primary">Download</a>
+        <a href="${escapeHtml(file.url)}" download="${escapeHtml(file.name)}" class="btn btn-sm btn-primary">Download</a>
       `;
       el.offeredList.appendChild(item);
     });
@@ -1024,7 +1140,20 @@
 
     item.querySelector('.copy-text-btn').addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(text);
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          const ok = document.execCommand('copy');
+          ta.remove();
+          if (!ok) throw new Error('execCommand copy failed');
+        }
         showToast('Copied to clipboard!');
       } catch (e) {
         showToast('Could not copy', 'error');
@@ -1049,14 +1178,14 @@
     if (!el.historyList) return;
     el.historyList.innerHTML = '';
 
-    const isDesktop = state.deviceType === 'windows';
+    const isHost = state.isHost;
 
-    // On mobile, hide the "Open Downloads Folder" button that controls Windows File Explorer
+    // Only the host PC can open Windows File Explorer on its local Downloads folder
     if (el.btnOpenDownloadsFolder) {
-      el.btnOpenDownloadsFolder.style.display = isDesktop ? 'inline-flex' : 'none';
+      el.btnOpenDownloadsFolder.style.display = isHost ? 'inline-flex' : 'none';
     }
     if (el.mobileSavePathBadge) {
-      el.mobileSavePathBadge.style.display = isDesktop ? 'none' : 'block';
+      el.mobileSavePathBadge.style.display = isHost ? 'none' : 'block';
     }
 
     if (state.history.length === 0) {
@@ -1071,18 +1200,18 @@
       const icon = isReceived ? '📥' : '📤';
 
       let actionBtnHtml = '';
-      if (isDesktop && item.savedPath) {
-        // Desktop user can highlight the file in Windows File Explorer
+      if (isHost && item.savedPath) {
+        // Host PC user can highlight the file in Windows File Explorer
         actionBtnHtml = `<button class="btn btn-sm btn-outline open-file-btn" data-path="${escapeHtml(item.savedPath)}">📂 Show in Folder</button>`;
-      } else if (!isDesktop && item.savedPath) {
-        // Mobile user gets a direct download/save button for their phone!
+      } else if (!isHost && item.savedPath) {
+        // Remote devices (phones, tablets, other PCs) get a direct download/save button
         const downloadUrl = `/api/transfer/file/${encodeURIComponent(item.name)}`;
-        actionBtnHtml = `<a href="${downloadUrl}" download="${escapeHtml(item.name)}" class="btn btn-sm btn-primary">⬇️ Save to Phone</a>`;
+        actionBtnHtml = `<a href="${downloadUrl}" download="${escapeHtml(item.name)}" class="btn btn-sm btn-primary">⬇️ Save to Device</a>`;
       }
 
       const directionLabel = isReceived
         ? `Received from ${escapeHtml(item.sender || 'Peer Device')}`
-        : `Sent to ${escapeHtml(item.recipient || 'Mobile Phone')}`;
+        : `Sent to ${escapeHtml(item.recipient || 'Peer Device')}`;
 
       row.innerHTML = `
         <div class="history-icon">${icon}</div>
@@ -1094,14 +1223,14 @@
         </div>
         <div class="history-actions" style="display: flex; gap: 8px; align-items: center;">
           ${actionBtnHtml}
-          <button class="btn btn-sm btn-outline delete-history-item-btn" data-id="${item.id}" title="Delete from history" style="color: var(--danger, #ef4444); border-color: rgba(239, 68, 68, 0.3); padding: 4px 8px;">
+          <button class="btn btn-sm btn-outline delete-history-item-btn" data-id="${escapeHtml(item.id)}" title="Delete from history" style="color: var(--danger, #ef4444); border-color: rgba(239, 68, 68, 0.3); padding: 4px 8px;">
             🗑️
           </button>
         </div>
       `;
 
-      // Only desktop attaches the local Explorer launcher
-      if (isDesktop) {
+      // Only host PC attaches the local Explorer launcher
+      if (isHost) {
         const openBtn = row.querySelector('.open-file-btn');
         if (openBtn) {
           openBtn.addEventListener('click', () => {
@@ -1161,12 +1290,10 @@
 
   // Bluetooth & Hotspot integrations
   function initBluetoothAndHotspot() {
-    const isDesktop = state.deviceType === 'windows';
-
     if (el.btnLaunchBluetooth) {
       el.btnLaunchBluetooth.addEventListener('click', async () => {
-        if (!isDesktop) {
-          showToast('On Android, open your phone Settings > Bluetooth to pair.', 'info');
+        if (!state.isHost) {
+          showToast('Open Bluetooth settings on this device to pair.', 'info');
           return;
         }
         try {
@@ -1180,8 +1307,8 @@
 
     if (el.btnOpenHotspot) {
       el.btnOpenHotspot.addEventListener('click', async () => {
-        if (!isDesktop) {
-          showToast('On Android, open Settings > Hotspot to turn on Wi-Fi hotspot.', 'info');
+        if (!state.isHost) {
+          showToast('Open Hotspot settings on this device to turn on Wi-Fi hotspot.', 'info');
           return;
         }
         try {
@@ -1192,8 +1319,8 @@
 
     if (el.btnOpenBtSettings) {
       el.btnOpenBtSettings.addEventListener('click', async () => {
-        if (!isDesktop) {
-          showToast('On Android, open Settings > Bluetooth.', 'info');
+        if (!state.isHost) {
+          showToast('Open Bluetooth settings on this device.', 'info');
           return;
         }
         try {
@@ -1247,7 +1374,7 @@
         await qrScanner.start();
       } catch (err) {
         el.cameraModal.classList.remove('active');
-        showToast('Camera permission denied or camera not found', 'error');
+        showToast(err && err.message ? err.message : 'Camera permission denied or camera not found', 'error');
       }
     });
 
@@ -1278,13 +1405,13 @@
 
     if (el.btnSaveSettings) {
       el.btnSaveSettings.addEventListener('click', async () => {
-        const isDesktop = state.deviceType === 'windows';
+        const isHost = state.isHost;
         try {
           const payload = {
             autoAccept: el.autoAcceptToggle ? el.autoAcceptToggle.checked : false,
           };
-          // Only desktop PC sets the server downloads directory
-          if (isDesktop && el.downloadsDirInput) {
+          // Only host PC sets the server downloads directory
+          if (isHost && el.downloadsDirInput) {
             payload.downloadsDir = el.downloadsDirInput.value.trim();
           }
 
@@ -1293,13 +1420,36 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
-          if (res.ok) showToast('Settings saved successfully!');
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success !== false) {
+            if (isHost && el.downloadsDirInput && data.downloadsDir) {
+              el.downloadsDirInput.value = data.downloadsDir;
+            }
+            showToast('Settings saved successfully!');
+          } else {
+            if (isHost && el.downloadsDirInput && data.downloadsDir) {
+              el.downloadsDirInput.value = data.downloadsDir;
+            }
+            showToast(data.error || 'Failed to save settings', 'error');
+          }
         } catch (e) {
           showToast('Failed to save settings', 'error');
         }
       });
     }
 
+    if (el.networkSelect) {
+      el.networkSelect.addEventListener('change', () => {
+        updateQR(el.networkSelect.value);
+      });
+    }
+    if (el.btnCloseHotspotQr && el.hotspotQrModal) {
+      el.btnCloseHotspotQr.addEventListener('click', () => {
+        const currentUrl = el.hotspotQrModal.dataset.url;
+        if (currentUrl) state.dismissedHotspotUrls.add(currentUrl);
+        hideHotspotQrModal();
+      });
+    }
     if (el.btnAcceptRequest) {
       el.btnAcceptRequest.addEventListener('click', () => approvePendingRequest(true));
     }
@@ -1355,8 +1505,13 @@
   }
 
   function escapeHtml(str) {
-    if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   // Boot

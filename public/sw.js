@@ -18,8 +18,8 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
 
-  // NEVER cache API calls, chunk uploads, downloads, or SSE streams
-  if (url.pathname.startsWith('/api/') || event.request.method !== 'GET') {
+  // NEVER cache API calls, chunk uploads, downloads, SSE streams, or non-http(s) requests
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.pathname.startsWith('/api/') || event.request.method !== 'GET') {
     return;
   }
 

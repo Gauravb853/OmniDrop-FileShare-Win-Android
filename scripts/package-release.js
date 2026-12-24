@@ -1,7 +1,7 @@
 // scripts/package-release.js - Packages clean release zip without git, tests, or temp files
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 
 const rootDir = path.resolve(__dirname, '..');
 const distDir = path.join(rootDir, 'dist');
@@ -47,9 +47,10 @@ for (const item of includeList) {
   }
 }
 
-// Use native PowerShell Compress-Archive to create zip
-const psCmd = `Compress-Archive -Path "${tempReleaseDir}" -DestinationPath "${zipPath}" -Force`;
-execSync(`powershell -NoProfile -Command "${psCmd}"`, { stdio: 'inherit' });
+// Use native PowerShell Compress-Archive with LiteralPath and single-quote escaping
+const escapedSrc = tempReleaseDir.replace(/'/g, "''");
+const escapedDest = zipPath.replace(/'/g, "''");
+execFileSync('powershell', ['-NoProfile', '-Command', `Compress-Archive -LiteralPath '${escapedSrc}' -DestinationPath '${escapedDest}' -Force`], { stdio: 'inherit' });
 
 // Cleanup temp folder
 fs.rmSync(tempReleaseDir, { recursive: true, force: true });

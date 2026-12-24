@@ -12,6 +12,15 @@ const system = require('./system.js');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
+// Detect if running inside a Node.js Single Executable Application (OmniDrop.exe)
+let sea = null;
+try {
+  const candidate = require('node:sea');
+  if (candidate && typeof candidate.isSea === 'function' && candidate.isSea()) {
+    sea = candidate;
+  }
+} catch (e) {}
+
 // MIME types dictionary
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -29,26 +38,81 @@ const MIME_TYPES = {
   '.pdf': 'application/pdf',
 };
 
-// Helper: Parse JSON body
+// Helper: Parse JSON body safely (UTF-8 multi-byte safe)
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let failed = false;
     req.on('data', chunk => {
-      body += chunk;
-      if (body.length > 5 * 1024 * 1024) { // Max 5MB for JSON payloads
+      if (failed) return;
+      totalBytes += chunk.length;
+      if (totalBytes > 5 * 1024 * 1024) { // Max 5MB for JSON payloads
+        failed = true;
         req.destroy();
-        reject(new Error('Payload too large'));
+        const err = new Error('Payload too large');
+        err.statusCode = 413;
+        reject(err);
+        return;
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
+      if (failed) return;
       try {
+        const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (err) {
+        err.statusCode = 400;
         reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', err => {
+      if (!failed) reject(err);
+    });
   });
+}
+
+// Helper: Parse HTTP Range header per RFC 9110
+function parseRangeHeader(rangeHeader, fileSize) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match) return null;
+  const [, startStr, endStr] = match;
+  if (startStr === '' && endStr === '') return null;
+
+  let start;
+  let end;
+  if (startStr === '') {
+    // Suffix range: bytes=-N
+    const suffixLength = parseInt(endStr, 10);
+    if (!Number.isInteger(suffixLength) || suffixLength <= 0 || fileSize === 0) return null;
+    start = Math.max(0, fileSize - suffixLength);
+    end = fileSize - 1;
+  } else {
+    start = parseInt(startStr, 10);
+    end = endStr === '' ? fileSize - 1 : parseInt(endStr, 10);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= fileSize || end < start) {
+      return null;
+    }
+    end = Math.min(end, fileSize - 1);
+  }
+  return { start, end };
+}
+
+// Helper: Pipe a file read stream safely with error handling & disconnect cleanup
+function streamFileToRes(fileStream, res) {
+  fileStream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('File read error');
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!res.writableEnded && !fileStream.destroyed) fileStream.destroy();
+  });
+  return fileStream.pipe(res);
 }
 
 // Helper: Send JSON response
@@ -57,19 +121,62 @@ function sendJson(res, statusCode, data) {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   });
   res.end(JSON.stringify(data));
 }
 
 // Helper: Serve static file
 function serveStaticFile(req, res, pathname) {
-  let relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\//, '');
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Bad Request');
+  }
+  let relativePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
   // Sanitize path against directory traversal
   const safePath = path.normalize(relativePath).replace(/^(\.\.[\/\\])+/, '');
-  const filePath = path.join(PUBLIC_DIR, safePath);
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  // Serve embedded assets directly from memory when running as standalone OmniDrop.exe
+  if (sea) {
+    const assetKey = 'public/' + safePath.replace(/\\/g, '/');
+    const tryServeAsset = (key, fallbackStatus = false) => {
+      try {
+        const raw = sea.getRawAsset(key);
+        const buf = Buffer.from(raw);
+        const ext = path.extname(key).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        const headers = {
+          'Content-Type': contentType,
+          'Content-Length': buf.length,
+          'Access-Control-Allow-Origin': '*',
+        };
+        if (fallbackStatus || ext === '.html' || ext === '.js' || ext === '.css' || ext === '.json' || key.endsWith('sw.js')) {
+          headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+          headers['Pragma'] = 'no-cache';
+          headers['Expires'] = '0';
+        } else {
+          headers['Cache-Control'] = 'public, max-age=86400';
+        }
+        res.writeHead(200, headers);
+        res.end(buf);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+    if (tryServeAsset(assetKey)) return;
+    if (tryServeAsset('public/index.html', true)) return;
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    return res.end('Not Found');
+  }
+
+  const resolvedPublic = path.resolve(PUBLIC_DIR);
+  const filePath = path.resolve(resolvedPublic, safePath);
+
+  if (filePath !== resolvedPublic && !filePath.startsWith(resolvedPublic + path.sep)) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
@@ -84,7 +191,7 @@ function serveStaticFile(req, res, pathname) {
           return res.end('Not Found');
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        fs.createReadStream(indexPath).pipe(res);
+        streamFileToRes(fs.createReadStream(indexPath), res);
       });
       return;
     }
@@ -109,7 +216,7 @@ function serveStaticFile(req, res, pathname) {
     }
 
     res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
+    streamFileToRes(fs.createReadStream(filePath), res);
   });
 }
 
@@ -118,15 +225,20 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': '*',
       'Access-Control-Max-Age': '86400',
     });
     return res.end();
   }
 
-  const host = req.headers.host || 'localhost';
-  const reqUrl = new URL(req.url, `http://${host}`);
+  let reqUrl;
+  try {
+    const host = req.headers.host || 'localhost';
+    reqUrl = new URL(req.url, `http://${host}`);
+  } catch (urlErr) {
+    return sendJson(res, 400, { error: 'Invalid request URL' });
+  }
   const pathname = reqUrl.pathname;
   const searchParams = reqUrl.searchParams;
 
@@ -139,6 +251,7 @@ const server = http.createServer(async (req, res) => {
         deviceType: config.deviceType,
         hostname: config.hostname,
         port: config.port,
+        isHost: network.isLocalAddress(req.socket.remoteAddress),
         network: netInfo,
         config: {
           downloadsDir: config.downloadsDir,
@@ -152,7 +265,12 @@ const server = http.createServer(async (req, res) => {
     // 2. API: QR Code Generation
     if (pathname === '/api/qr' && req.method === 'GET') {
       const targetUrl = searchParams.get('url') || network.getNetworkInfo(config.port).primary.url;
-      const svg = qr.generateSVG(targetUrl, { size: 280, padding: 3 });
+      let svg;
+      try {
+        svg = qr.generateSVG(targetUrl, { size: 280, padding: 3 });
+      } catch (qrErr) {
+        return sendJson(res, 400, { error: qrErr.message });
+      }
       res.writeHead(200, {
         'Content-Type': 'image/svg+xml',
         'Cache-Control': 'public, max-age=86400',
@@ -164,7 +282,7 @@ const server = http.createServer(async (req, res) => {
     // 3. API: Real-time Server-Sent Events (SSE)
     if (pathname === '/api/events' && req.method === 'GET') {
       const clientId = searchParams.get('id') || null;
-      const peerName = searchParams.get('name') || 'Mobile Client';
+      const peerName = searchParams.get('name') || 'Phone';
       const peerType = searchParams.get('type') || 'android';
       sse.handleConnection(req, res, { clientId, name: peerName, type: peerType });
       return;
@@ -195,6 +313,12 @@ const server = http.createServer(async (req, res) => {
         transferId: session.id,
         status: session.status,
         autoAccepted: session.status === 'accepted',
+        files: session.files.map(f => ({
+          id: f.id,
+          name: f.name,
+          size: f.size,
+          resumeOffset: f.bytesReceived || 0,
+        })),
       });
     }
 
@@ -240,11 +364,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((pathname.startsWith('/api/transfer/history/') && req.method === 'DELETE') || (pathname === '/api/transfer/history/delete' && req.method === 'POST')) {
-      let id = pathname.replace('/api/transfer/history/', '');
+      let id = req.method === 'DELETE' ? pathname.replace('/api/transfer/history/', '') : '';
       if (req.method === 'POST') {
         const body = await parseJsonBody(req);
-        id = body.id || id;
+        id = typeof body.id === 'string' ? body.id : '';
       }
+      if (!id) return sendJson(res, 400, { success: false, error: 'History item id required' });
       const deleted = transfer.deleteHistoryItem(id);
       return sendJson(res, 200, { success: deleted });
     }
@@ -290,9 +415,12 @@ const server = http.createServer(async (req, res) => {
       const range = req.headers.range;
 
       if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const parsed = parseRangeHeader(range, fileSize);
+        if (!parsed) {
+          res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+          return res.end();
+        }
+        const { start, end } = parsed;
         const chunksize = end - start + 1;
         const fileStream = fs.createReadStream(filePath, { start, end });
 
@@ -303,7 +431,7 @@ const server = http.createServer(async (req, res) => {
           'Content-Type': 'application/octet-stream',
           'Content-Disposition': `attachment; filename="${encodeURIComponent(staged.name)}"`,
         });
-        return fileStream.pipe(res);
+        return streamFileToRes(fileStream, res);
       } else {
         res.writeHead(200, {
           'Content-Length': fileSize,
@@ -311,7 +439,7 @@ const server = http.createServer(async (req, res) => {
           'Accept-Ranges': 'bytes',
           'Content-Disposition': `attachment; filename="${encodeURIComponent(staged.name)}"`,
         });
-        return fs.createReadStream(filePath).pipe(res);
+        return streamFileToRes(fs.createReadStream(filePath), res);
       }
     }
 
@@ -327,8 +455,12 @@ const server = http.createServer(async (req, res) => {
         return res.end('Transfer was cancelled or expired');
       }
 
-      const fileRecord = transferSession ? transferSession.files.find(f => f.id === fileId) : null;
-      const fileName = fileRecord ? fileRecord.name : 'downloaded_file';
+      const fileRecord = transferSession.files.find(f => f.id === fileId);
+      if (!fileRecord) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        return res.end('File not found in transfer session');
+      }
+      const fileName = fileRecord.name || 'downloaded_file';
 
       const stagedPath = path.join(config.tempDir, `${transferId}_${fileId}.staged`);
       const partPath = path.join(config.tempDir, `${transferId}_${fileId}.part`);
@@ -431,17 +563,21 @@ const server = http.createServer(async (req, res) => {
         }
 
         // Delete staged file after successful delivery
-        if (targetPath.includes('.staged')) {
-          setTimeout(() => {
+        if (targetPath.endsWith('.staged')) {
+          const cleanupTimer = setTimeout(() => {
             try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch (e) {}
           }, 15000);
+          if (cleanupTimer.unref) cleanupTimer.unref();
         }
       };
 
       if (range) {
-        const rangeParts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(rangeParts[0], 10);
-        const end = rangeParts[1] ? parseInt(rangeParts[1], 10) : fileSize - 1;
+        const parsed = parseRangeHeader(range, fileSize);
+        if (!parsed) {
+          res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+          return res.end();
+        }
+        const { start, end } = parsed;
         const chunksize = end - start + 1;
         const fileStream = fs.createReadStream(targetPath, { start, end });
 
@@ -457,6 +593,9 @@ const server = http.createServer(async (req, res) => {
         fileStream.on('data', chunk => {
           rangeStreamed += chunk.length;
           broadcastProgress(start + rangeStreamed);
+          if (start + rangeStreamed >= fileSize) {
+            fireCompleteOnce();
+          }
         });
 
         fileStream.on('end', () => {
@@ -466,7 +605,7 @@ const server = http.createServer(async (req, res) => {
           }
         });
 
-        return fileStream.pipe(res);
+        return streamFileToRes(fileStream, res);
       } else {
         res.writeHead(200, {
           'Content-Length': fileSize,
@@ -481,20 +620,33 @@ const server = http.createServer(async (req, res) => {
         fileStream.on('data', chunk => {
           fullStreamed += chunk.length;
           broadcastProgress(fullStreamed);
+          if (fullStreamed >= fileSize) {
+            fireCompleteOnce();
+          }
         });
 
         fileStream.on('end', () => {
           fireCompleteOnce();
         });
 
-        return fileStream.pipe(res);
+        return streamFileToRes(fileStream, res);
       }
     }
 
     // 12b. API: Download Any Received File by Name (Allows Phone to download previously received files)
     if (pathname.startsWith('/api/transfer/file/') && req.method === 'GET') {
-      const rawName = decodeURIComponent(pathname.replace('/api/transfer/file/', ''));
-      const safeName = path.basename(rawName);
+      let rawName;
+      try {
+        rawName = decodeURIComponent(pathname.replace('/api/transfer/file/', ''));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        return res.end('Bad Request');
+      }
+      const safeName = path.basename(rawName.replace(/\\/g, '/'));
+      if (!safeName || safeName === '.history.json') {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        return res.end('File not found');
+      }
       const filePath = path.join(config.downloadsDir, safeName);
 
       if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
@@ -507,9 +659,12 @@ const server = http.createServer(async (req, res) => {
       const range = req.headers.range;
 
       if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const parsed = parseRangeHeader(range, fileSize);
+        if (!parsed) {
+          res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+          return res.end();
+        }
+        const { start, end } = parsed;
         const chunksize = end - start + 1;
         const fileStream = fs.createReadStream(filePath, { start, end });
 
@@ -520,7 +675,7 @@ const server = http.createServer(async (req, res) => {
           'Content-Type': 'application/octet-stream',
           'Content-Disposition': `attachment; filename="${encodeURIComponent(safeName)}"`,
         });
-        return fileStream.pipe(res);
+        return streamFileToRes(fileStream, res);
       } else {
         res.writeHead(200, {
           'Content-Length': fileSize,
@@ -528,17 +683,17 @@ const server = http.createServer(async (req, res) => {
           'Accept-Ranges': 'bytes',
           'Content-Disposition': `attachment; filename="${encodeURIComponent(safeName)}"`,
         });
-        return fs.createReadStream(filePath).pipe(res);
+        return streamFileToRes(fs.createReadStream(filePath), res);
       }
     }
 
     // 13. API: Shared Clipboard / Text
     if (pathname === '/api/clipboard' && req.method === 'POST') {
       const body = await parseJsonBody(req);
-      if (body.text) {
+      if (typeof body.text === 'string' && body.text.length > 0) {
         sse.broadcast('CLIPBOARD_RECEIVED', {
           text: body.text,
-          senderName: body.senderName || 'Peer Device',
+          senderName: typeof body.senderName === 'string' && body.senderName.trim() ? body.senderName : 'Peer Device',
           timestamp: Date.now(),
         });
         return sendJson(res, 200, { success: true });
@@ -570,8 +725,20 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/system/settings' && req.method === 'POST') {
       const body = await parseJsonBody(req);
-      if (body.downloadsDir) system.setDownloadsDirectory(body.downloadsDir);
+      let dirOk = true;
+      if (body.downloadsDir !== undefined) {
+        dirOk = system.setDownloadsDirectory(body.downloadsDir);
+        if (dirOk) transfer.loadHistory();
+      }
       if (typeof body.autoAccept === 'boolean') config.autoAccept = body.autoAccept;
+      if (!dirOk) {
+        return sendJson(res, 400, {
+          success: false,
+          error: 'Invalid or unwritable downloads directory',
+          downloadsDir: config.downloadsDir,
+          autoAccept: config.autoAccept,
+        });
+      }
       return sendJson(res, 200, {
         success: true,
         downloadsDir: config.downloadsDir,
@@ -582,10 +749,46 @@ const server = http.createServer(async (req, res) => {
     // Fallthrough: Serve Frontend Web Application
     serveStaticFile(req, res, pathname);
   } catch (err) {
-    console.error('Unhandled server error:', err);
-    sendJson(res, 500, { error: err.message });
+    const statusCode = err && err.statusCode ? err.statusCode : 500;
+    if (statusCode >= 500) console.error('Unhandled server error:', err);
+    if (!res.headersSent) {
+      sendJson(res, statusCode, { error: err.message });
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
   }
 });
+
+// Monitor network adapter changes (e.g. PC hotspot enabled or connected to phone hotspot)
+let networkMonitorTimer = null;
+function startNetworkMonitor() {
+  if (networkMonitorTimer) clearInterval(networkMonitorTimer);
+  const getSig = (netInfo) =>
+    `${netInfo.primary.address}|${netInfo.primary.type}|${netInfo.hotspot && netInfo.hotspot.active ? netInfo.hotspot.url : ''}|${netInfo.all.map(a => a.address).sort().join(',')}`;
+
+  let lastInfo = network.getNetworkInfo(config.port);
+  let lastSig = getSig(lastInfo);
+
+  networkMonitorTimer = setInterval(() => {
+    const current = network.getNetworkInfo(config.port);
+    const sig = getSig(current);
+    if (sig !== lastSig) {
+      const prevPrimaryAddr = lastInfo.primary.address;
+      const isHotspot = !!(current.hotspot && current.hotspot.active);
+      const switchedWireless = current.primary.type === 'wifi' && current.primary.address !== prevPrimaryAddr;
+      const promptQR = current.primary.type !== 'localhost' && (isHotspot || switchedWireless);
+
+      lastInfo = current;
+      lastSig = sig;
+      sse.broadcast('NETWORK_CHANGED', {
+        network: current,
+        promptQR,
+        hotspot: current.hotspot,
+      });
+    }
+  }, 2500);
+  if (networkMonitorTimer.unref) networkMonitorTimer.unref();
+}
 
 // Start Server
 function startServer() {
@@ -616,6 +819,22 @@ function startServer() {
 
     // Start UDP discovery
     discovery.start();
+
+    // Watch for hotspot activation or Wi-Fi network switch to push immediate QR prompt
+    startNetworkMonitor();
+
+    // Auto-open browser when launched as standalone OmniDrop.exe
+    if (sea && process.platform === 'win32' && !process.env.OMNIDROP_NO_BROWSER) {
+      try {
+        const { spawn } = require('node:child_process');
+        const browser = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', `http://localhost:${config.port}`], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        browser.on('error', () => {});
+        browser.unref();
+      } catch (e) {}
+    }
   });
 
   server.on('error', err => {
@@ -632,6 +851,7 @@ function startServer() {
 // Graceful exit
 process.on('SIGINT', () => {
   console.log('\nShutting down OmniDrop...');
+  if (networkMonitorTimer) clearInterval(networkMonitorTimer);
   discovery.stop();
   server.close(() => {
     process.exit(0);

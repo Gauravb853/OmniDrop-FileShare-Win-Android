@@ -35,7 +35,7 @@ if %errorLevel% EQU 0 (
     echo Your phone can now reach this PC at:
     echo.
     for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /i "IPv4" ^| findstr "192.168"') do (
-        echo   http:%%a:5050
+        for /f "tokens=*" %%b in ("%%a") do echo   http://%%b:5050
     )
     echo.
     echo You can close this window and restart OmniDrop.
